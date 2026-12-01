@@ -52,6 +52,22 @@ En Mac/Linux usa `./iniciar.sh` en lugar de `iniciar.bat`.
 
 Después de cambiar el `.env`, cierra la ventana negra y vuelve a abrir `iniciar.bat`.
 
+### Mostrar u ocultar el navegador desde la aplicación
+
+Entra como **administrador** y abre **Verificar → Navegador del banco**. Selecciona
+**Sí, ver el navegador** o **No, trabajar oculto** y pulsa **Aplicar**. Las cajeras
+no pueden cambiar esta opción.
+
+El cambio se aplica con el programa encendido, después de las consultas que ya
+estaban en cola. Se reinicia el navegador del banco y se intenta cerrar su sesión;
+la siguiente consulta vuelve a entrar a BDV. El panel muestra cuándo terminó el
+cambio o si hubo un error. La preferencia se guarda en `BDV_OCULTAR_NAVEGADOR`
+del `.env` para los próximos arranques.
+
+La ventana aparece en **la computadora principal**, donde corre el programa.
+Si el administrador entra desde otra computadora, esta opción no transmite la
+pantalla del banco a su navegador.
+
 ---
 
 ## 2. Crear los usuarios de las cajeras

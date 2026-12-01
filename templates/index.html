@@ -1,6 +1,55 @@
 {% extends "base.html" %}
 {% block contenido %}
 {% if aviso %}<div class="aviso">{{ aviso }}</div>{% endif %}
+{% if yo.rol == 'admin' %}
+<details class="config-navegador" open>
+ <summary>Navegador del banco</summary>
+ <p id="estado-navegador" role="status" aria-live="polite">{% if navegador.pendiente %}Cambio pendiente…{% elif navegador.error %}{{ navegador.error }}{% elif navegador.disponible %}Modo actual: {{ 'oculto' if navegador.ocultar else 'visible' }}.{% else %}Iniciando navegador…{% endif %}</p>
+ <form method="post" action="{{ url_for('configurar_navegador') }}" class="fila" id="form-navegador">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <label for="modo-navegador">Mostrar ventana:</label>
+  <select name="modo" id="modo-navegador" {% if navegador.pendiente %}disabled{% endif %}>
+   <option value="visible" {% if not navegador.ocultar %}selected{% endif %}>Sí, ver el navegador</option>
+   <option value="oculto" {% if navegador.ocultar %}selected{% endif %}>No, trabajar oculto</option>
+  </select>
+  <button class="sec" id="aplicar-navegador" {% if navegador.pendiente %}disabled{% endif %}>Aplicar</button>
+ </form>
+ <small>La ventana se muestra en la computadora principal. Al cambiar de modo se reinicia el navegador después de las consultas pendientes; la siguiente consulta vuelve a iniciar sesión en BDV. La preferencia queda guardada.</small>
+</details>
+<script>
+(() => {
+ const estado = document.getElementById('estado-navegador');
+ const selector = document.getElementById('modo-navegador');
+ const boton = document.getElementById('aplicar-navegador');
+ let anterior = {{ navegador | tojson }};
+ function mostrar(datos) {
+  estado.textContent = datos.pendiente ? 'Cambio pendiente: esperando o reiniciando el navegador…' :
+   (datos.error || (datos.disponible ? 'Modo actual: ' + (datos.ocultar ? 'oculto.' : 'visible.') : 'Iniciando navegador…'));
+  estado.className = datos.error ? 'error' : 'gris';
+  selector.disabled = boton.disabled = datos.pendiente;
+  if (anterior.pendiente && !datos.pendiente) selector.value = datos.ocultar ? 'oculto' : 'visible';
+  anterior = datos;
+ }
+ mostrar(anterior);
+ async function actualizar() {
+  try {
+   const respuesta = await fetch({{ url_for('estado_navegador') | tojson }}, {cache: 'no-store'});
+   if (!respuesta.ok || respuesta.redirected) return;
+   mostrar(await respuesta.json());
+  } catch (_) {
+   estado.textContent = 'No se pudo actualizar el estado. Comprueba la conexión con la computadora principal.';
+  } finally {
+   setTimeout(actualizar, 2500);
+  }
+ }
+ setTimeout(actualizar, 2500);
+ document.getElementById('form-navegador').addEventListener('submit', () => {
+  boton.disabled = true;
+  boton.textContent = 'Solicitando…';
+ });
+})();
+</script>
+{% endif %}
 <form method="post" action="{{ url_for('verificar_pago') }}" class="fila"
       onsubmit="var b=document.getElementById('btn');b.disabled=true;b.innerText='⏳ Verificando con BDV...';">
  <input type="hidden" name="csrf" value="{{ csrf }}">

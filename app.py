@@ -34,12 +34,12 @@ import unicodedata
 from datetime import datetime
 from pathlib import Path
 
-from dotenv import load_dotenv
+from dotenv import load_dotenv, set_key
 import secrets
 import socket
 from functools import wraps
 
-from flask import (Flask, abort, redirect, render_template, request, session,
+from flask import (Flask, abort, jsonify, redirect, render_template, request, session,
                    url_for)
 from werkzeug.security import check_password_hash, generate_password_hash
 from playwright.sync_api import sync_playwright, TimeoutError as PWTimeout
@@ -137,12 +137,13 @@ def db():
 # ---------------------------------------------------------------- navegador
 
 class Banco:
-    def __init__(self):
+    def __init__(self, ocultar=None):
+        self.ocultar = OCULTAR if ocultar is None else ocultar
         self.pw = sync_playwright().start()
         ctx = None
         for channel in ("chrome", "msedge", None):
             try:
-                opts = {"headless": OCULTAR, "viewport": {"width": 1366, "height": 800},
+                opts = {"headless": self.ocultar, "viewport": {"width": 1366, "height": 800},
                         # Sin esto Playwright abre Chrome con --no-sandbox y aparece la
                         # barra amarilla "marca de línea de comandos no admitida".
                         "chromium_sandbox": SANDBOX}
@@ -153,9 +154,20 @@ class Banco:
             except Exception:
                 continue
         if not ctx:
+            self.pw.stop()
             raise RuntimeError("No se pudo iniciar el navegador. Asegúrate de tener Google Chrome o Microsoft Edge instalado.")
         self.ctx = ctx
         self.page = self.ctx.pages[0] if self.ctx.pages else self.ctx.new_page()
+
+    def detener(self):
+        try:
+            if self.logueado():
+                self.cerrar_sesion()
+        finally:
+            try:
+                self.ctx.close()
+            finally:
+                self.pw.stop()
 
     # --- sesión
     def en_login(self):
@@ -531,6 +543,60 @@ class Trabajador(threading.Thread):
     def __init__(self):
         super().__init__(daemon=True)
         self.cola = queue.Queue()
+        self._estado_lock = threading.Lock()
+        self._estado = {"ocultar": OCULTAR, "pendiente": False,
+                        "disponible": False, "error": None}
+
+    def estado_navegador(self):
+        with self._estado_lock:
+            return dict(self._estado)
+
+    def solicitar_visibilidad(self, ocultar):
+        with self._estado_lock:
+            if self._estado["pendiente"]:
+                return "Ya hay un cambio de navegador pendiente. Espera a que termine."
+            if self._estado["ocultar"] == ocultar and self._estado["disponible"]:
+                return "El navegador ya está en ese modo."
+            self._estado.update(pendiente=True, error=None)
+            self.cola.put(("__NAVEGADOR__", ocultar, None))
+        return "Cambio solicitado. Se aplicará al terminar las consultas anteriores."
+
+    def _cambiar_navegador(self, banco, ocultar):
+        anterior = self.estado_navegador()["ocultar"]
+        nuevo = None
+        try:
+            if banco is not None:
+                banco.detener()
+            nuevo = Banco(ocultar=ocultar)
+            # Solo se guarda la preferencia después de abrir el nuevo navegador.
+            set_key(str(BASE / ".env"), "BDV_OCULTAR_NAVEGADOR",
+                    "si" if ocultar else "no", quote_mode="never")
+        except Exception as e:
+            print("[!] No se pudo cambiar el navegador:", e)
+            if nuevo is not None:
+                try:
+                    nuevo.detener()
+                except Exception:
+                    pass
+            try:
+                banco = Banco(ocultar=anterior)
+            except Exception as recuperacion:
+                print("[!] No se pudo recuperar el navegador:", recuperacion)
+                banco = None
+            with self._estado_lock:
+                self._estado.update(pendiente=False, disponible=banco is not None,
+                                    error=("No se pudo aplicar el cambio. Se conservó el modo anterior."
+                                           if banco is not None else
+                                           "No se pudo abrir el navegador. Revisa la consola e intenta aplicar el modo otra vez."))
+        else:
+            banco = nuevo
+            with self._estado_lock:
+                self._estado.update(ocultar=ocultar, pendiente=False,
+                                    disponible=True, error=None)
+        if banco is not None:
+            banco.ultimo_uso = banco.ultimo_ping = 0
+        self.banco = banco
+        return banco
 
     def consultar(self, ref, monto):
         resp = queue.Queue()
@@ -556,23 +622,24 @@ class Trabajador(threading.Thread):
         self.join(timeout=20)
 
     def run(self):
+        b = None
         try:
-            self.banco = Banco()
+            b = Banco()
         except Exception as e:
             print("[!] No se pudo abrir el navegador:", e)
-            while True:                          # responde el error en vez de colgarse
-                item = self.cola.get()
-                if item is None:
-                    return
-                item[2].put((False, RuntimeError(f"No se pudo abrir el navegador: {e}")))
-        b = self.banco
-        b.ultimo_uso = b.ultimo_ping = 0
+            with self._estado_lock:
+                self._estado["error"] = "No se pudo abrir el navegador. Revisa la consola y aplica el modo para reintentar."
+        self.banco = b
+        if b is not None:
+            b.ultimo_uso = b.ultimo_ping = 0
+        with self._estado_lock:
+            self._estado["disponible"] = b is not None
         while True:
             try:
                 item = self.cola.get(timeout=5)
             except queue.Empty:
                 try:
-                    if b.logueado():
+                    if b is not None and b.logueado():
                         if time.time() - b.ultimo_uso > SESION_MIN * 60:
                             print(f"-> [Inactividad] {SESION_MIN:g} min sin consultas: cerrando sesion en el banco...")
                             b.cerrar_sesion()
@@ -582,20 +649,24 @@ class Trabajador(threading.Thread):
                     pass
                 continue
             if item is None:                     # el programa se está cerrando
-                if b.logueado():
-                    b.cerrar_sesion()
-                b.ctx.close()
-                b.pw.stop()
+                if b is not None:
+                    b.detener()
                 return
+            if item[0] == "__NAVEGADOR__":
+                b = self._cambiar_navegador(b, item[1])
+                continue
             if item[0] == "__CIERRE__":
-                if b.logueado():
+                if b is not None and b.logueado():
                     print("-> Cerrando sesion manual a peticion del administrador...")
                     b.cerrar_sesion()
-                b.ultimo_uso = b.ultimo_ping = 0
+                if b is not None:
+                    b.ultimo_uso = b.ultimo_ping = 0
                 item[2].put(True)
                 continue
             ref, monto, resp = item
             try:
+                if b is None:
+                    raise RuntimeError("El navegador no está disponible. Pide al administrador que revise su estado y aplique el modo de nuevo.")
                 resp.put((True, verificar(b, ref, monto)))
             except Exception as e:
                 resp.put((False, e))
@@ -793,7 +864,24 @@ def crear_app(trabajador):
         finally:
             con.close()
         return render_template("index.html", ultimo=ultimo, hist=hist,
-                               aviso=session.pop("aviso", None))
+                               aviso=session.pop("aviso", None),
+                               navegador=trabajador.estado_navegador() if yo["rol"] == "admin" else None)
+
+    @app.route("/navegador", methods=["POST"])
+    @requiere_admin
+    def configurar_navegador():
+        modo = request.form.get("modo")
+        if modo not in ("visible", "oculto"):
+            abort(400, "Selecciona un modo de navegador válido.")
+        session["aviso"] = trabajador.solicitar_visibilidad(modo == "oculto")
+        return redirect(url_for("index"))
+
+    @app.route("/navegador/estado", methods=["GET"])
+    @requiere_admin
+    def estado_navegador():
+        respuesta = jsonify(trabajador.estado_navegador())
+        respuesta.headers["Cache-Control"] = "no-store"
+        return respuesta
 
     @app.route("/verificar", methods=["POST"])
     @requiere_login
